@@ -85,7 +85,11 @@ def main(argv=None):
 
     summary = core.sort_playlist(youtube, config, topics, dry_run=args.dry_run,
                                  remove_from_source=not args.keep, max_videos=args.max,
-                                 auto_create=auto, log=print, watch_ids=watch_ids)
+                                 auto_create=auto, log=print, watch_ids=watch_ids,
+                                 watch_cleanup=watch_sync.remove if not args.import_file else None)
+    if summary["watch_cleanup"]:
+        print(f"Watch Later: {summary['watch_planned']} planned removals, "
+              f"{len(summary['watch_removed'])} confirmed.")
     print(f"\nDone: {summary['sorted']} sorted, {summary['unmatched']} unmatched, "
           f"{summary['provisional']} provisional, {summary['promoted']} reclassified, "
           f"{summary['skipped']} skipped, {summary['errors']} errors, "
@@ -93,7 +97,7 @@ def main(argv=None):
     for t in summary["new_topics"]:
         verb = "Would create" if args.dry_run else "Created"
         print(f"  {verb} playlist '{t['title']}' ({t['count']} videos; keywords: {', '.join(t['keywords'])})")
-    return 0
+    return 1 if summary["watch_error"] else 0
 
 
 if __name__ == "__main__":

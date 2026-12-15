@@ -1,6 +1,8 @@
 """Load Watch Later from a dedicated browser profile controlled by the user."""
 
 import os
+import re
+from contextlib import contextmanager
 from pathlib import Path
 import shutil
 import subprocess
@@ -56,7 +58,8 @@ _READ_ROWS = """() => {
     }).filter(Boolean);
     const more = list.querySelector('ytd-continuation-item-renderer');
     (more || rows[rows.length-1])?.scrollIntoView({block: 'center'});
-    return {ids, rows: rows.length, more: !!more};
+    const empty = list.querySelector('ytd-message-renderer')?.innerText.trim();
+    return {ids, rows: rows.length, more: !!more, empty};
 }"""
 
 
@@ -69,6 +72,9 @@ def collect(page, stopped=lambda: False):
         if page.url.split("#")[0].split("&")[0] != URL:
             raise RuntimeError("Open Connect Watch Later and sign in to YouTube again.")
         data = page.evaluate(_READ_ROWS)
+        if data and not data["rows"] and not ids and not data["more"] and data.get("empty") in (
+                "No videos in this playlist yet", "No videos in this playlist yet."):
+            return []
         if data and data["rows"]:
             ids.update(dict.fromkeys(v for v in data["ids"] if VIDEO_ID.fullmatch(v)))
             state = (data["rows"], len(ids), data["more"])
@@ -87,7 +93,8 @@ def collect(page, stopped=lambda: False):
     return []
 
 
-def sync(stopped=lambda: False):
+@contextmanager
+def _browser():
     from playwright.sync_api import Error, sync_playwright
 
     if not profile_dir().is_dir():
@@ -99,10 +106,69 @@ def sync(stopped=lambda: False):
                 args=["--disable-background-mode"], timeout=20000)
             try:
                 page = context.pages[0] if context.pages else context.new_page()
-                page.goto(URL, wait_until="domcontentloaded", timeout=45000)
-                return collect(page, stopped)
+                yield page
             finally:
                 context.close()
     except Error as exc:
         raise RuntimeError("Could not load Watch Later. Close the separate Watch Later browser "
                            "window, check your connection and retry Sync.") from exc
+
+
+def sync(stopped=lambda: False):
+    with _browser() as page:
+        page.goto(URL, wait_until="domcontentloaded", timeout=45000)
+        return collect(page, stopped)
+
+
+def _check_channel(page, channel):
+    page.goto("https://www.youtube.com/account_advanced", wait_until="domcontentloaded", timeout=45000)
+    if not page.url.startswith("https://www.youtube.com/account_advanced"):
+        raise RuntimeError("Reconnect Watch Later to verify the YouTube channel.")
+    if not channel or not re.fullmatch(r"UC[\w-]{22}", channel):
+        raise RuntimeError("Could not verify the sorter channel.")
+    try:
+        page.wait_for_function(
+            "id => Array.from(document.querySelectorAll('input')).some(i => i.value === id)",
+            arg=channel, timeout=10000)
+    except Exception as exc:
+        raise RuntimeError("Could not confirm the same YouTube channel. Check Connect Watch Later.") from exc
+
+
+def _remove_row(page, vid):
+    """Act only on the unique row for this video and the explicit Watch Later action."""
+    if not VIDEO_ID.fullmatch(vid) or page.url.split("&")[0] != URL:
+        raise RuntimeError("Could not verify the Watch Later video.")
+    link = page.locator(
+        f'a[href^="/watch?v={vid}&"], a[href="/watch?v={vid}"], '
+        f'a[href^="/shorts/{vid}?"], a[href="/shorts/{vid}"]')
+    row = page.locator("ytd-playlist-video-list-renderer ytd-playlist-video-renderer").filter(has=link)
+    if row.count() != 1 or page.locator("ytd-menu-popup-renderer:visible").count():
+        raise RuntimeError("Could not identify a unique Watch Later row.")
+    row.locator("ytd-menu-renderer button").click(timeout=5000)
+    popup = page.locator("ytd-menu-popup-renderer:visible")
+    popup.get_by_text(re.compile(r"^\s*Remove from Watch later\s*$", re.I)).click(timeout=5000)
+    row.wait_for(state="detached", timeout=8000)
+    popup.wait_for(state="hidden", timeout=5000)
+
+
+def remove(ids, channel, stopped, log):
+    """Remove confirmed copies only. Never replay a click after an uncertain result."""
+    with _browser() as page:
+        _check_channel(page, channel)
+        page.goto(URL + "&hl=en", wait_until="domcontentloaded", timeout=45000)
+        current = collect(page, stopped)
+        wanted = set(ids)
+        targets = [vid for vid in current if vid in wanted]
+        clicked = []
+        for vid in reversed(targets):
+            if stopped():
+                break
+            _remove_row(page, vid)
+            clicked.append(vid)
+            log(f"Removing sorted videos from Watch Later ({len(clicked)}/{len(targets)})")
+            page.wait_for_timeout(450)
+        if not clicked:
+            return []
+        page.reload(wait_until="domcontentloaded", timeout=45000)
+        remaining = set(collect(page))
+        return [vid for vid in clicked if vid not in remaining]

@@ -33,6 +33,28 @@ class BrowserSyncTests(unittest.TestCase):
                 page.goto(watch_sync.URL)
                 self.assertEqual(watch_sync.collect(page), ["abcdefghijk", "12345678901"])
                 self.assertEqual(watch_sync.collect(page, lambda: True), [])
+                page.set_content("""
+                    <ytd-playlist-video-list-renderer>
+                      <ytd-playlist-video-renderer>
+                        <a href="/watch?v=abcdefghijk&list=WL">Keep</a>
+                      </ytd-playlist-video-renderer>
+                      <ytd-playlist-video-renderer id="target">
+                        <a href="/watch?v=12345678901&list=WL">Sorted</a>
+                        <ytd-menu-renderer>
+                          <button onclick="document.querySelector('#popup').hidden=false">Menu</button>
+                        </ytd-menu-renderer>
+                      </ytd-playlist-video-renderer>
+                    </ytd-playlist-video-list-renderer>
+                    <ytd-menu-popup-renderer id="popup" hidden>
+                      <button onclick="document.body.innerHTML=''">Remove from another playlist</button>
+                      <button onclick="document.querySelector('#target').remove();this.parentNode.hidden=true">
+                        Remove from Watch later
+                      </button>
+                    </ytd-menu-popup-renderer>""")
+                watch_sync._remove_row(page, "12345678901")
+                self.assertEqual(page.locator("ytd-playlist-video-renderer").all_inner_texts(), ["Keep"])
+                with self.assertRaises(RuntimeError):
+                    watch_sync._remove_row(page, "12345678901")
                 page.goto("https://accounts.google.com/")
                 with self.assertRaises(RuntimeError):
                     watch_sync.collect(page)

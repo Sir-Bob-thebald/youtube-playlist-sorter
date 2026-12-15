@@ -13,7 +13,10 @@ import time
 from collections import Counter, defaultdict
 
 from google.auth.transport.requests import Request
+from google.auth.exceptions import RefreshError, TransportError
 from google.oauth2.credentials import Credentials
+from googleapiclient.http import HttpRequest
+from requests.exceptions import Timeout
 import google_auth_oauthlib.flow
 import googleapiclient.discovery
 import googleapiclient.errors
@@ -112,6 +115,34 @@ def save_topics(topics, path=TOPICS_FILE):
 # Authentication
 # --------------------------------------------------------------------------- #
 
+def _network_call(operation, *, read_only, reconnect=lambda: None):
+    """Only repeat reads. An interrupted write may already have reached YouTube."""
+    for attempt in range(3):
+        try:
+            return operation()
+        except (ConnectionError, TimeoutError, Timeout, TransportError) as exc:
+            reconnect()
+            if not read_only:
+                raise RuntimeError(
+                    "The YouTube connection dropped during a change. The last change may "
+                    "have succeeded. Check the playlist and run Preview before sorting again."
+                ) from exc
+            if attempt == 2:
+                raise RuntimeError(
+                    "Google could not be reached after three attempts. Check your connection "
+                    "or VPN, then retry. Your saved sign-in is still in place."
+                ) from exc
+            time.sleep(2 ** attempt)
+
+
+class YouTubeRequest(HttpRequest):
+    def execute(self, http=None, num_retries=0):
+        transport = http if http is not None else self.http
+        execute = super().execute
+        return _network_call(lambda: execute(http=transport, num_retries=0),
+                             read_only=self.method == "GET", reconnect=transport.close)
+
+
 def get_authenticated_service(client_secrets_file, token_file=TOKEN_FILE, log=_noop):
     """Return an authorised YouTube client, reusing a cached token when possible."""
     creds = None
@@ -124,8 +155,10 @@ def get_authenticated_service(client_secrets_file, token_file=TOKEN_FILE, log=_n
     if creds and creds.expired and creds.refresh_token:
         try:
             log("Refreshing saved credentials...")
-            creds.refresh(Request())
-        except Exception:
+            _network_call(lambda: creds.refresh(Request()), read_only=True)
+        except RefreshError as exc:
+            if "invalid_grant" not in str(exc):
+                raise
             creds = None
 
     if not creds or not creds.valid:
@@ -142,7 +175,8 @@ def get_authenticated_service(client_secrets_file, token_file=TOKEN_FILE, log=_n
     with open(token_file, "w", encoding="utf-8") as f:
         f.write(creds.to_json())
 
-    return googleapiclient.discovery.build(API_SERVICE_NAME, API_VERSION, credentials=creds)
+    return googleapiclient.discovery.build(API_SERVICE_NAME, API_VERSION, credentials=creds,
+                                            requestBuilder=YouTubeRequest)
 
 
 def sign_out(token_file=TOKEN_FILE):
@@ -257,7 +291,8 @@ def score_video(video, topics):
     Keywords match at the start of a word, so "politic" also matches "political".
     """
     title = video["title"].lower()
-    text = title + " " + video.get("description", "").lower()
+    description = re.sub(r"https?://\S+", "", video.get("description", "").lower())
+    text = title + " " + description
     scores = defaultdict(int)
     for topic, keywords in topics.items():
         for keyword in keywords:
@@ -273,7 +308,7 @@ def score_video(video, topics):
     return dict(scores)
 
 
-def categorize_video(video, topics, threshold=1):
+def categorize_video(video, topics, threshold=2):
     """Return the list of topics a video belongs to (possibly empty)."""
     qualified = {t: s for t, s in score_video(video, topics).items() if s >= threshold}
     if not qualified:
@@ -495,9 +530,37 @@ def _retire_copy(youtube, quota, record, vid, destinations):
             return
 
 
+def _verified_watch_copies(youtube, mapping, earlier, destinations, quota, stopped, preview=None):
+    """Re-read destination memberships. Legacy history alone cannot authorize removal."""
+    found = defaultdict(set)
+    candidates = earlier | set(destinations)
+    if not candidates:
+        return []
+    for pid in set(mapping.values()) - {WATCH_LATER_ID, "(new)"}:
+        token = None
+        while not stopped():
+            page = youtube.playlistItems().list(part="contentDetails,snippet", playlistId=pid,
+                                                maxResults=50, pageToken=token).execute()
+            quota.add(QUOTA_LIST)
+            for item in page.get("items", []):
+                vid = item["contentDetails"]["videoId"]
+                title = item.get("snippet", {}).get("title", vid)
+                if title in UNAVAILABLE_TITLES:
+                    continue
+                if vid in candidates:
+                    if preview and vid in earlier and vid not in found:
+                        preview({"id": vid, "title": title}, [], "verified earlier")
+                    found[vid].add(pid)
+            token = page.get("nextPageToken")
+            if not token:
+                break
+    return [vid for vid, playlists in found.items()
+            if vid in earlier or destinations[vid].issubset(playlists)]
+
+
 def sort_playlist(youtube, config, topics, *, dry_run=False, remove_from_source=True,
                   max_videos=None, delay=0.5, auto_create=None, log=_noop, on_result=None,
-                  on_progress=None, should_stop=lambda: False, watch_ids=None):
+                  on_progress=None, should_stop=lambda: False, watch_ids=None, watch_cleanup=None):
     """Sort videos from the source playlist into topic playlists.
 
     ``auto_create`` (see DEFAULT_AUTO_CREATE) enables creating new playlists for
@@ -515,6 +578,10 @@ def sort_playlist(youtube, config, topics, *, dry_run=False, remove_from_source=
     mapping = {t: pid for t, pid in config["topic_playlists"].items() if pid and pid != source_id}
     processed = config.setdefault("processed_videos", [])
     processed_set = set(processed)
+    cleanup = source_id == WATCH_LATER_ID and remove_from_source and watch_cleanup is not None
+    imported = set(watch_ids or [])
+    earlier = imported & processed_set
+    destinations = {}
 
     if source_id == WATCH_LATER_ID:
         remove_from_source = False
@@ -547,24 +614,38 @@ def sort_playlist(youtube, config, topics, *, dry_run=False, remove_from_source=
     new_names = {t["name"] for t in new_topics}
 
     promotions = [v for v in previous if any(t in mapping for t in categorize_video(v, topics))]
+    earlier.difference_update(v["id"] for v in promotions)
     if new_names:
         # Keep the qualifying new video with its older provisional group in a capped run.
         videos.sort(key=lambda v: not new_names.intersection(categorize_video(v, topics)))
-    videos = promotions + videos
-    if max_videos:
-        videos = videos[:max_videos]
-
     from .similarity import nearest
     mapped = {t: keywords for t, keywords in topics.items() if t in mapping}
-    uncertain = [v for v in videos if v["id"] not in processed_set
-                 and not any(t in mapping for t in categorize_video(v, topics))]
-    guesses = nearest(uncertain, mapped, should_stop)
+    # A deferred video must not permanently occupy a slot in every later batch.
+    queue = promotions + videos
+    videos, guesses = [], {}
+    limit = max_videos or len(queue)
+    remaining = limit
+    for start in range(0, len(queue), max(1, limit)):
+        if remaining <= 0 or should_stop():
+            break
+        batch = queue[start:start + limit]
+        uncertain = [v for v in batch if v["id"] not in processed_set
+                     and not any(t in mapping for t in categorize_video(v, topics))]
+        guesses.update(nearest(uncertain, mapped, should_stop))
+        for v in batch:
+            videos.append(v)
+            if (v["id"] in guesses or v["id"] in records or
+                    (v["id"] not in processed_set and any(t in mapping for t in categorize_video(v, topics)))):
+                remaining -= 1
+                if remaining == 0:
+                    break
     if guesses and not dry_run and channel is None:
         channel = _channel(youtube, quota)
 
     summary = {"sorted": 0, "skipped": 0, "unmatched": 0, "errors": 0,
                "total": len(videos), "dry_run": dry_run, "new_topics": new_topics,
-               "promoted": 0, "provisional": 0}
+               "promoted": 0, "provisional": 0, "watch_removed": [], "watch_planned": 0,
+               "watch_cleanup": cleanup, "watch_error": ""}
 
     for i, video in enumerate(videos, 1):
         if should_stop():
@@ -598,6 +679,8 @@ def sort_playlist(youtube, config, topics, *, dry_run=False, remove_from_source=
             log(f"Matched {matched} but no playlist is mapped: {video['title']}")
             _emit(on_result, video, matched, "no playlist mapped")
         elif dry_run:
+            if cleanup and vid in imported:
+                summary["watch_planned"] += 1
             summary["sorted"] += 1
             summary["promoted"] += int(bool(record))
             summary["provisional"] += int(provisional)
@@ -629,7 +712,9 @@ def sort_playlist(youtube, config, topics, *, dry_run=False, remove_from_source=
                         summary["errors"] += 1
                         summary["quota_used"] = quota.used
                         return summary
-            if added and (not record or len(added) == len(targets)):
+            if added and len(added) == len(targets):
+                if cleanup and vid in imported:
+                    destinations[vid] = {mapping[t] for t in added}
                 action = "copied"
                 if provisional:
                     config.setdefault("provisional", {}).setdefault(channel, {})[vid] = {
@@ -663,6 +748,24 @@ def sort_playlist(youtube, config, topics, *, dry_run=False, remove_from_source=
 
         _emit(on_progress, i, len(videos))
 
+    if cleanup and not should_stop():
+        try:
+            log("Checking copies in your topic playlists…")
+            verified = _verified_watch_copies(youtube, mapping, earlier, destinations, quota, should_stop,
+                                              on_result if dry_run else None)
+            summary["watch_planned"] += len(verified)
+            if not dry_run and verified and not should_stop():
+                channel = channel or _channel(youtube, quota)
+                summary["watch_removed"] = watch_cleanup(verified, channel, should_stop, log)
+                if len(summary["watch_removed"]) != len(verified):
+                    summary["watch_error"] = "Some removals were not confirmed. Sync again to check."
+            if not dry_run and set(destinations) - set(verified):
+                summary["watch_error"] = "Some copies could not be verified and were kept in Watch Later."
+        except Exception as exc:
+            summary["watch_error"] = "Watch Later cleanup incomplete. Sync again before retrying."
+            log(f"Watch Later cleanup: {exc}")
+        if summary["watch_error"]:
+            log(summary["watch_error"])
     summary["quota_used"] = quota.used
     return summary
 

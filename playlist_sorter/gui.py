@@ -101,6 +101,7 @@ class App(tk.Tk):
         self.youtube = None
         self.playlists = []          # [{'id', 'title'}] from the account
         self.watch_ids = []
+        self.watch_synced = False
         self.worker = None
         self.busy = False
         self.stop_event = threading.Event()
@@ -163,8 +164,8 @@ class App(tk.Tk):
         box.place(relx=0.5, rely=0.42, anchor="center")
         ttk.Label(box, text="Tidy up your YouTube playlists", style="Title.TLabel").pack()
         ttk.Label(box, style="Lead.TLabel", justify="center",
-                  text="Import Watch Later and copy videos to topic playlists.\n"
-                       "Your Watch Later list stays intact.").pack(pady=(8, 26))
+                  text="Sort Watch Later into topic playlists.\n"
+                       "Unmatched videos stay in Watch Later.").pack(pady=(8, 26))
         self.signin_btn = ttk.Button(box, text="Sign in with Google", style="Primary.TButton",
                                      command=self.sign_in)
         self.signin_btn.pack()
@@ -184,7 +185,7 @@ class App(tk.Tk):
         # Status card: count + actions
         self.import_bar = ttk.Frame(frame)
         ttk.Label(self.import_bar, style="Muted.TLabel",
-                  text="Connect once, then Watch Later syncs at startup. Sorting keeps originals."
+                  text="Sync to move sorted videos. File and clipboard imports only copy."
                   ).pack(side="bottom", anchor="w", pady=4)
         ttk.Button(self.import_bar, text="Connect Watch Later",
                    command=self.connect_watch).pack(side="left")
@@ -463,7 +464,7 @@ class App(tk.Tk):
                 return
             self.config_data["watch_auto_sync"] = True
             core.save_config(self.config_data)
-            self._use_watch_ids(ids)
+            self._use_watch_ids(ids, synced=True)
             self.log(f"Synced {len(ids)} Watch Later videos.")
 
         self._in_background(lambda: watch_sync.sync(self.stop_event.is_set), done, reset)
@@ -488,7 +489,8 @@ class App(tk.Tk):
             return
         self._use_watch_ids(ids)
 
-    def _use_watch_ids(self, ids):
+    def _use_watch_ids(self, ids, synced=False):
+        self.watch_synced = synced
         self.watch_ids = ids
         self.last_preview = None
         self._clear_results()
@@ -595,13 +597,15 @@ class App(tk.Tk):
 
         topics = {t: list(k) for t, k in self.topics.items()}
         auto = dict(self.config_data["auto_create"])
-        remove = self.remove_var.get() and not core.is_watch_later(self.source_name)
+        remove = self.remove_var.get()
+        cleanup = watch_sync.remove if self.watch_synced else None
         max_videos = self.config_data["max_videos_per_run"]
 
         def work():
             return core.sort_playlist(
                 self.youtube, self.config_data, topics, dry_run=dry_run, watch_ids=self.watch_ids,
-                remove_from_source=remove, max_videos=max_videos, auto_create=auto, log=self.log,
+                remove_from_source=remove, watch_cleanup=cleanup, max_videos=max_videos,
+                auto_create=auto, log=self.log,
                 on_result=lambda v, t, a: self.events.put(("result", v, t, a)),
                 on_progress=lambda d, n: self.events.put(("progress", d, n)),
                 should_stop=self.stop_event.is_set,
@@ -615,13 +619,25 @@ class App(tk.Tk):
                 self.last_preview = summary
             else:
                 self.last_preview = None
+                removed = set(summary["watch_removed"])
+                self.watch_ids = [vid for vid in self.watch_ids if vid not in removed]
                 self.refresh()
+            if summary["watch_error"]:
+                messagebox.showwarning(APP_TITLE, summary["watch_error"], parent=self)
 
         self._in_background(work, done, lambda: self._set_busy(False))
 
     def _confirm_text(self):
         verb = "Move" if self.remove_var.get() and not core.is_watch_later(self.source_name) else "Copy"
         p = self.last_preview
+        if core.is_watch_later(self.source_name) and self.watch_synced and self.remove_var.get():
+            count = f"up to {p['watch_planned']} videos" if p and p.get("watch_cleanup") else "sorted videos"
+            detail = (f"Sort {p['sorted']} videos and create {len(p['new_topics'])} playlists?"
+                      if p else "Sort videos into topic playlists?")
+            return (detail + f"\n\nRemove {count} from Watch Later after verifying the copies? "
+                    "This includes provisional matches and previously sorted videos. "
+                    "Unmatched videos stay. Only app-created provisional copies can be removed "
+                    "from other playlists.")
         if p:
             if not p["sorted"]:
                 return "The last preview found nothing to sort. Run anyway?"
@@ -689,6 +705,9 @@ class App(tk.Tk):
                 else:
                     parent = self._group(("topic", topic), f"★  {topic.title()}  (new playlist)", "new")
                 self.tree.insert(parent, "end", text=title, tags=("video",))
+        elif action == "verified earlier":
+            parent = self._group("cleanup", "Already sorted · remove from Watch Later", "group")
+            self.tree.insert(parent, "end", text=title, tags=("video",))
         elif action == "already processed":
             parent = self._group("skipped", "Already sorted before", "stay")
             self.tree.insert(parent, "end", text=title, tags=("video",))
@@ -702,7 +721,7 @@ class App(tk.Tk):
             self.tree.insert(parent, "end", text=title, tags=("video",))
 
     def _show_summary(self, s):
-        if s["total"] == 0:
+        if s["total"] == 0 and not s["watch_planned"] and not s["watch_error"]:
             self.results_title.set("Nothing to sort")
             self.results_note.set("No new accessible videos in this import." if core.is_watch_later(self.source_name)
                                   else f"“{self.source_name}” is empty.")
@@ -710,13 +729,18 @@ class App(tk.Tk):
         stopped = " (stopped early)" if s["sorted"] + s["unmatched"] + s["skipped"] + s["errors"] < s["total"] else ""
         if s["dry_run"]:
             self.results_title.set("Preview" + stopped)
-            self.results_note.set(f"{s['sorted']} would be sorted, {s['unmatched']} would stay. "
-                                  "Nothing has changed yet — click Sort now to apply.")
+            if core.is_watch_later(self.source_name):
+                detail = (f"{s['watch_planned']} to remove from Watch Later after verification."
+                          if s["watch_cleanup"] else "Watch Later unchanged.")
+                self.results_note.set(f"{s['sorted']} to sort, {s['unmatched']} unmatched. " + detail)
+            else:
+                self.results_note.set(f"{s['sorted']} would be sorted, {s['unmatched']} would stay.")
         else:
             self.results_title.set("Done" + stopped)
             note = f"{s['sorted']} sorted, {s['unmatched']} unmatched."
             if core.is_watch_later(self.source_name):
-                note += " Watch Later unchanged."
+                note += (f" {len(s['watch_removed'])} confirmed removed from Watch Later."
+                         if s["watch_cleanup"] else " Watch Later unchanged.")
             if s["errors"]:
                 note += f" {s['errors']} couldn't be sorted."
             self.results_note.set(note)
@@ -923,7 +947,7 @@ class SettingsWindow(tk.Toplevel):
             self.test_result.set("")
             return
         topics = core.categorize_video({"title": title, "description": ""}, self.app.topics)
-        self.test_result.set("→ " + (", ".join(topics) if topics else "no keyword match (use Preview for closest topic)"))
+        self.test_result.set("→ " + (", ".join(topics) if topics else "no keyword match (Preview checks related topics)"))
 
     # ------------------------------------------------------- playlists tab --
 
@@ -1026,7 +1050,7 @@ class SettingsWindow(tk.Toplevel):
         row.pack(fill="x")
         ttk.Label(row, text="Playlist to sort from:").pack(side="left")
         ttk.Entry(row, textvariable=app.source_var, width=28).pack(side="left", padx=6)
-        ttk.Checkbutton(sorting, text="Remove sorted videos (regular playlists only)",
+        ttk.Checkbutton(sorting, text="Remove sorted videos from the source, including synced Watch Later",
                         variable=app.remove_var).pack(anchor="w", pady=(8, 0))
         row = ttk.Frame(sorting)
         row.pack(fill="x", pady=(8, 0))

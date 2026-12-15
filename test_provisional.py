@@ -26,6 +26,11 @@ class ProvisionalTests(unittest.TestCase):
         api.delete.side_effect = lambda id: Mock(execute=lambda: self.items.pop(id))
         self.config = {"source_playlist_id": "WL", "topic_playlists": {"art": "art-id"}}
         self.topics = {"art": ["art"]}
+        # Simulate a genuinely related provisional destination in the ownership tests.
+        matcher = patch("playlist_sorter.similarity.nearest",
+                        side_effect=lambda videos, *_: {v["id"]: "art" for v in videos})
+        self.matcher = matcher.start()
+        self.addCleanup(matcher.stop)
         self.fail_insert = False
         for name, effect in [("save_config", lambda c: json.dumps(c)),
                              ("save_topics", lambda t: self.topics.update(t)),
@@ -112,3 +117,23 @@ class ProvisionalTests(unittest.TestCase):
 
     def test_fixed_threshold(self):
         self.assertEqual(core.new_playlist_threshold(500, 15), 10)
+
+    def test_deferred_until_ten(self):
+        self.matcher.side_effect = lambda *_: {}
+        self.assertEqual(self.sort(range(9))["unmatched"], 9)
+        self.assertFalse(self.config["processed_videos"])
+        self.assertNotIn("provisional", self.config)
+        self.api.playlistItems.assert_not_called()
+        result = self.sort(range(10))
+        self.assertEqual(result["sorted"], 10)
+        self.assertEqual({pl for pl, vid in self.items.values()}, {"Movies"})
+        self.api.playlistItems.return_value.delete.assert_not_called()
+
+    def test_deferred_does_not_consume_limit(self):
+        self.matcher.side_effect = lambda *_: {}
+        with patch.object(core, "get_playlist_videos", return_value=[
+                {"id": "0", "title": "Baking bread"}, {"id": "1", "title": "Art"}]):
+            result = self.sort(range(2), max_videos=1)
+        self.assertEqual((result["sorted"], result["unmatched"]), (1, 1))
+        self.assertEqual(self.config["processed_videos"], ["1"])
+        self.api.playlistItems.return_value.delete.assert_not_called()

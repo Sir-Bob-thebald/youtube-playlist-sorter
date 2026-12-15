@@ -9,10 +9,22 @@ class CategoryTests(unittest.TestCase):
                          "requires cached MiniLM")
     def test_local_similarity(self):
         examples = [{"id": "a", "title": "The greatest movie directors in Hollywood"},
-                    {"id": "b", "title": "Solving quadratic equations with fractions"}]
+                    {"id": "b", "title": "Advanced mathematics and differential equations"},
+                    {"id": "c", "title": "Baking sourdough bread"}]
         choices = similarity.nearest(examples, {"cinema": ["film", "screenplay"],
                                                 "math": ["algebra", "calculus"]}, lambda: False)
         self.assertEqual(choices, {"a": "cinema", "b": "math"})
+        self.assertEqual(similarity.nearest(examples[2:], {"math": ["algebra"]}, lambda: False), {})
+
+    def test_tied_topics_deferred(self):
+        import numpy as np
+        with patch.object(similarity, "_embed", side_effect=[np.eye(2), np.array([[.66, .64]])]):
+            self.assertEqual(similarity.nearest([{"id": "a", "title": "Ambiguous"}],
+                                               {"one": [], "two": []}, lambda: False), {})
+
+    def test_incidental_description(self):
+        video = {"title": "Bread recipes", "description": "Use code SAVE. https://example.com/code"}
+        self.assertFalse(core.categorize_video(video, {"programming": ["code"]}))
 
     def preview(self, n):
         videos = [{"id": str(i), "title": ["Film", "Movies", "Cinema"][i % 3] + f" review {i}"}
@@ -30,18 +42,21 @@ class CategoryTests(unittest.TestCase):
         self.assertEqual(config["processed_videos"], [])
         return summary, results
 
-    def test_nine(self):
+    @patch.object(similarity, "nearest", return_value={})
+    def test_nine(self, nearest):
         summary, results = self.preview(9)
         self.assertFalse(summary["new_topics"])
-        self.assertEqual(results, [(["art"], "would copy (closest topic)")] * 9)
+        self.assertEqual(results, [([], "no match")] * 9)
+        self.assertEqual(summary["unmatched"], 9)
 
     def test_ten(self):
         summary, results = self.preview(10)
         self.assertEqual(summary["new_topics"][0]["title"], "Movies")
         self.assertEqual(results, [(["movies"], "would copy (new playlist)")] * 10)
 
+    @patch.object(similarity, "nearest", return_value={"test": "art"})
     @patch("playlist_sorter.core.save_config")
-    def test_fallback_insert(self, save):
+    def test_fallback_insert(self, save, nearest):
         api = Mock()
         api.channels.return_value.list.return_value.execute.return_value = {"items": [{"id": "mine"}]}
         api.playlistItems.return_value.list.return_value.execute.return_value = {"items": []}

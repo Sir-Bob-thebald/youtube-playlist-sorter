@@ -1,10 +1,12 @@
-"""Local MiniLM embeddings for choosing one closest mapped topic."""
+"""Suggest a provisional topic only when the semantic match is clear."""
 
 from functools import lru_cache
 import hashlib
 from pathlib import Path
 
 MODEL_DIR = Path(__file__).resolve().parent.parent / ".topic-model"
+MIN_SIMILARITY = 0.40
+MIN_LEAD = 0.06
 BASE = "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/751bff37182d3f1213fa05d7196b954e230abad9/"
 
 
@@ -56,8 +58,6 @@ def nearest(videos, topics, stopped):
     if not videos or not topics:
         return {}
     names = list(topics)
-    if len(names) == 1:
-        return {v["id"]: names[0] for v in videos}
     vectors = _embed([name + ". " + ", ".join(topics[name]) for name in names])
     choices = {}
     for start in range(0, len(videos), 16):
@@ -66,6 +66,11 @@ def nearest(videos, topics, stopped):
         batch = videos[start:start + 16]
         texts = [". ".join(filter(None, (v["title"], v.get("description", "").split("http")[0][:220].strip())))
                  for v in batch]
-        for video, index in zip(batch, (_embed(texts) @ vectors.T).argmax(axis=1)):
-            choices[video["id"]] = names[index]
+        for video, scores in zip(batch, _embed(texts) @ vectors.T):
+            best = int(scores.argmax())
+            if scores[best] < MIN_SIMILARITY:
+                continue
+            if len(names) > 1 and scores[best] - sorted(scores)[-2] < MIN_LEAD:
+                continue
+            choices[video["id"]] = names[best]
     return choices

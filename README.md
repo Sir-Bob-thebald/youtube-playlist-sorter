@@ -2,7 +2,7 @@
 
 Sort videos from **Watch Later** into topic playlists using keywords in their titles and descriptions.
 
-[YouTube's API](https://developers.google.com/youtube/v3/docs/playlistItems/list) cannot list Watch Later. The app reads the Watch Later page through a separate local browser profile and copies matches into topic playlists. Your originals stay in Watch Later. The app remembers processed videos between runs.
+[YouTube's API](https://developers.google.com/youtube/v3/docs/playlistItems/list) cannot list Watch Later. The app reads the Watch Later page through a separate local browser profile and copies matches into topic playlists. After a live sync, the default is to remove sorted videos from Watch Later once their destination copies are verified. The app remembers processed videos between runs.
 
 ## Features
 
@@ -11,7 +11,7 @@ Sort videos from **Watch Later** into topic playlists using keywords in their ti
 - **Playlist mapping**: topics are matched to playlists by name automatically, and you can override any match or create a missing playlist in one click
 - **Creates new playlists on its own**: when several unmatched videos share a theme (say ten chess videos), it creates a playlist for them, but only once enough of them have built up
 - **Preview mode**: see exactly where every video would go before anything changes
-- **Move or copy**: choose either mode for regular playlists. Watch Later always uses copy mode
+- **Move or copy**: choose whether to remove sorted videos in Settings. File and clipboard imports always use copy mode
 - **Quota-aware**: caps videos per run, stops cleanly when the daily API quota runs out, and resumes where it left off
 - **Remembers your sign-in**: the OAuth token is cached locally, so you only log in once
 
@@ -51,7 +51,9 @@ Both launchers install the required packages the first time they run. To start i
    - The separate browser stays signed in locally. Signing out of the sorter disables automatic sync. To sign out of YouTube in that profile, open **Connect Watch Later**, sign out in the browser, close it and cancel the dialog.
    - If YouTube changes its layout or the browser cannot load your list, use **Import file** with a Google Takeout Watch Later CSV or **Import clipboard** with copied video links.
 3. Click **Preview** to see where every video would go, grouped by playlist. New playlists are marked with ★. Nothing changes in your account.
-4. Click **Sort now** to apply.
+4. Review the **Already sorted** group as well as new assignments. Click **Sort now** and confirm to apply.
+
+When removal is enabled, the sorter checks the destination playlists after copying. Every new assignment, including provisional assignments, must be present in all its selected destinations. Earlier processed videos still in Watch Later qualify only when a copy exists in a linked topic playlist. These earlier removals are additional to the per-run sorting limit. The sorter verifies the active browser channel against the API channel and uses each video's **Remove from Watch later** menu action. It checks the list again after reloading. If cleanup is interrupted, sync and preview again. Use **--keep** on the command line for copy-only runs.
 
 Everything else is in **Settings**:
 
@@ -78,7 +80,7 @@ For each topic, every keyword is matched case-insensitively at the start of a wo
 - **+3** if the keyword appears in the title
 - **+1** for each occurrence in the title or description
 
-If one topic clearly wins (more than twice the average score), the video goes there. Otherwise it is added to every topic that scored. Videos with no match go through category discovery first, then closest-topic matching.
+A keyword in the title qualifies. Descriptions need at least two keyword hits for the same topic, excluding URLs. If one topic clearly wins (more than twice the average score), the video goes there. Otherwise it is added to every qualifying topic. Videos with no match go through category discovery first, then closest-topic matching.
 
 ### New playlists for unmatched videos
 
@@ -86,11 +88,13 @@ Before sorting, the app looks at every video in the source playlist that matches
 
 The default threshold is **10 distinct videos**. Movie, film and cinema count together toward Movies. The threshold stays fixed as your collection grows. You can change it in Settings. The default limits are three new playlists per run and 20 topics overall.
 
-**[Provisional]** means the video has no linked keyword match yet. The sorter picks one closest topic and keeps the original in its source. The first comparison of multiple topics downloads MiniLM and its tokenizer (about 24 MB) to `.topic-model`. Matching then runs locally. Review guesses in Preview.
+**[Provisional]** means the video has no linked keyword match yet. The sorter makes a temporary copy only for a clear semantic match. The minimum cosine similarity is 0.40, with a lead of at least 0.06 over the runner-up. The first comparison downloads MiniLM and its tokenizer (about 24 MB) to `.topic-model`. Matching then runs locally. Review guesses in Preview.
 
-**[Reclassified]** means a provisional video now has a specific match. For example, nine provisional movie videos and one new movie video qualify for Movies. On **Sort now**, the app checks or adds the destination first. It removes only the exact provisional entry it inserted, after checking the playlist and video IDs. Manual entries and replacements stay in place. If a batch limit or failed transfer interrupts the move, run Sort again to resume. Sync and Preview do not change YouTube.
+**Staying in Watch Later** means no copy will be made. These videos remain eligible for a new group of 10 on future runs and do not consume the per-run sorting limit. Unmatched videos stay in Watch Later even when removal is enabled.
 
-Keep `youtube_config.json` private and backed up. It stores provisional titles, descriptions and playlist-item IDs by YouTube channel, including videos no longer in Watch Later. Older processed records lack ownership evidence and are left alone.
+**[Reclassified]** means a provisional video now has a specific match. For example, nine provisional movie videos and one new movie video qualify for Movies. On **Sort now**, the app checks or adds the destination first. In other playlists it removes only the exact provisional entry it inserted, after checking the playlist and video IDs. Manual entries and replacements stay in place. If a batch limit or failed transfer interrupts the move, run Sort again to resume. Sync and Preview do not change YouTube.
+
+Keep `youtube_config.json` private and backed up. It stores provisional titles, descriptions and playlist-item IDs by YouTube channel, including videos no longer in Watch Later. Older records do not authorize removing any entries from other topic playlists.
 
 New topics are added to `topics.json`, where you can rename them or refine their keywords like any other topic. Use **Preview only** to see which playlists would be created before anything changes. All of these settings are on the **Sort** tab, and you can switch the feature off there.
 
