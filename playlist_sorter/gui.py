@@ -11,7 +11,7 @@ import tkinter as tk
 import webbrowser
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-from . import core
+from . import core, watch_later, watch_sync
 
 APP_TITLE = "Playlist Sorter"
 UNMAPPED = "(not linked)"
@@ -100,6 +100,7 @@ class App(tk.Tk):
         self.topics = core.load_topics()
         self.youtube = None
         self.playlists = []          # [{'id', 'title'}] from the account
+        self.watch_ids = []
         self.worker = None
         self.busy = False
         self.stop_event = threading.Event()
@@ -162,8 +163,8 @@ class App(tk.Tk):
         box.place(relx=0.5, rely=0.42, anchor="center")
         ttk.Label(box, text="Tidy up your YouTube playlists", style="Title.TLabel").pack()
         ttk.Label(box, style="Lead.TLabel", justify="center",
-                  text="Add videos to a playlist called “To Sort”.\n"
-                       "This app files each one into the right topic playlist for you.").pack(pady=(8, 26))
+                  text="Import Watch Later and copy videos to topic playlists.\n"
+                       "Your Watch Later list stays intact.").pack(pady=(8, 26))
         self.signin_btn = ttk.Button(box, text="Sign in with Google", style="Primary.TButton",
                                      command=self.sign_in)
         self.signin_btn.pack()
@@ -181,7 +182,20 @@ class App(tk.Tk):
         frame = ttk.Frame(self.body, padding=(20, 8, 20, 14))
 
         # Status card: count + actions
+        self.import_bar = ttk.Frame(frame)
+        ttk.Label(self.import_bar, style="Muted.TLabel",
+                  text="Connect once, then Watch Later syncs at startup. Sorting keeps originals."
+                  ).pack(side="bottom", anchor="w", pady=4)
+        ttk.Button(self.import_bar, text="Connect Watch Later",
+                   command=self.connect_watch).pack(side="left")
+        ttk.Button(self.import_bar, text="Sync now",
+                   command=self.sync_watch).pack(side="left", padx=(6, 0))
+        ttk.Button(self.import_bar, text="Import clipboard",
+                   command=lambda: self.import_watch(False)).pack(side="left", padx=6)
+        ttk.Button(self.import_bar, text="Import file…",
+                   command=lambda: self.import_watch(True)).pack(side="left")
         status = card(frame)
+        self.status_outer = status.outer
         status.outer.pack(fill="x")
         top = ttk.Frame(status, style="Card.TFrame")
         top.pack(fill="x")
@@ -379,7 +393,7 @@ class App(tk.Tk):
             self.account_var.set("Signed in")
             self.log("Signed in.")
             self._show(self.main)
-            self.refresh()
+            self.refresh(on_done=self.auto_sync_watch)
 
         def failed():
             self.signin_btn.configure(state="normal", text="Sign in with Google")
@@ -391,14 +405,102 @@ class App(tk.Tk):
 
     def sign_out(self):
         core.sign_out()
+        self.config_data["watch_auto_sync"] = False
+        core.save_config(self.config_data)
         self.youtube = None
         self.playlists = []
         self.account_var.set("")
+        self.watch_ids = []
+        self.last_preview = None
         self.log("Signed out; saved token removed.")
         self.signin_btn.configure(state="normal", text="Sign in with Google")
         self._show(self.welcome)
 
     # ---------------------------------------------------------- playlists --
+
+    def connect_watch(self):
+        if self.busy:
+            return
+        try:
+            watch_sync.open_sign_in()
+        except (OSError, RuntimeError) as exc:
+            messagebox.showerror(APP_TITLE, str(exc), parent=self)
+            return
+        if messagebox.askokcancel("Connect Watch Later",
+                "Sign in to the same YouTube account in the separate browser window. "
+                "Check that Watch Later is visible, close that window, then click OK to sync.\n\n"
+                "This browser profile stays signed in locally. To disconnect, sign out in that window.",
+                parent=self):
+            self.sync_watch()
+
+    def auto_sync_watch(self):
+        if self.config_data.get("watch_auto_sync") and core.is_watch_later(self.source_name):
+            self.sync_watch()
+
+    def sync_watch(self):
+        if self.busy or not self.youtube:
+            return
+        if not watch_sync.profile_dir().is_dir():
+            self.connect_watch()
+            return
+        self.stop_event.clear()
+        self._set_busy(True)
+        self.progress_text.set("Syncing Watch Later…")
+        self.watch_ids = []
+        self.last_preview = None
+        self._clear_results()
+        self.count_var.set("…")
+        self.count_caption.set("Loading Watch Later…")
+        account = self.youtube
+
+        def reset():
+            self._set_busy(False)
+            self._show_watch_count()
+
+        def done(ids):
+            reset()
+            if self.stop_event.is_set() or self.youtube is not account or not core.is_watch_later(self.source_name):
+                return
+            self.config_data["watch_auto_sync"] = True
+            core.save_config(self.config_data)
+            self._use_watch_ids(ids)
+            self.log(f"Synced {len(ids)} Watch Later videos.")
+
+        self._in_background(lambda: watch_sync.sync(self.stop_event.is_set), done, reset)
+
+    def import_watch(self, from_file):
+        if self.busy:
+            return
+        try:
+            if from_file:
+                path = filedialog.askopenfilename(parent=self, title="Watch Later CSV or video links",
+                                                  filetypes=[("Watch Later", "*.csv *.txt *.html"), ("All", "*.*")])
+                if not path:
+                    return
+                ids = watch_later.read_file(path)
+            else:
+                ids = watch_later.clipboard_ids(self)
+        except (tk.TclError, OSError, ValueError):
+            ids = []
+        if not ids:
+            messagebox.showinfo(APP_TITLE, "No video links found. Copy the contents of the Watch Later "
+                                "page or import its Google Takeout CSV.", parent=self)
+            return
+        self._use_watch_ids(ids)
+
+    def _use_watch_ids(self, ids):
+        self.watch_ids = ids
+        self.last_preview = None
+        self._clear_results()
+        self.empty_label.place(relx=0.5, rely=0.45, anchor="center")
+        self._show_watch_count()
+
+    def _show_watch_count(self):
+        processed = set(self.config_data.get("processed_videos", []))
+        waiting = sum(vid not in processed for vid in self.watch_ids)
+        self.count_var.set(str(waiting))
+        self.count_caption.set(f"waiting · {len(self.watch_ids)} imported" if self.watch_ids
+                               else "Connect or sync Watch Later")
 
     def refresh(self, on_done=None):
         """Reload playlists, resolve the source and topic links, and count waiting videos."""
@@ -408,11 +510,15 @@ class App(tk.Tk):
         self.count_var.set("…")
         self.count_caption.set("Loading your playlists…")
         name = self.source_name
+        self.config_data["source_playlist_id"] = None
+        self.import_bar.pack_forget()
+        if core.is_watch_later(name):
+            self.import_bar.pack(before=self.status_outer, fill="x", pady=(0, 8))
 
         def work():
             playlists = core.list_my_playlists(self.youtube)
             source_id = core.find_playlist(playlists, name)
-            videos = core.get_playlist_videos(self.youtube, source_id) if source_id else []
+            videos = core.get_playlist_videos(self.youtube, source_id) if source_id and source_id != core.WATCH_LATER_ID else []
             return playlists, source_id, videos
 
         def done(result):
@@ -429,7 +535,9 @@ class App(tk.Tk):
             core.save_config(self.config_data)
             self.log(f"Loaded {len(playlists)} playlists; {len(mapping)} topics linked.")
 
-            if source_id:
+            if source_id == core.WATCH_LATER_ID:
+                self._show_watch_count()
+            elif source_id:
                 processed = set(self.config_data.get("processed_videos", []))
                 waiting = sum(1 for v in videos if v["id"] not in processed)
                 self.count_var.set(str(waiting))
@@ -465,8 +573,11 @@ class App(tk.Tk):
         if self.settings_window:
             self.settings_window.commit()
         self.persist()
+        if core.is_watch_later(self.source_name) and not self.watch_ids:
+            messagebox.showinfo(APP_TITLE, "Connect Watch Later or click Sync now first.", parent=self)
+            return
         if not self.config_data.get("source_playlist_id"):
-            messagebox.showinfo(APP_TITLE, f"Create a playlist called “{self.source_name}” first.", parent=self)
+            messagebox.showinfo(APP_TITLE, "Wait for playlists to load or check Settings.", parent=self)
             return
         if not self.config_data.get("topic_playlists") and not self.auto_var.get():
             messagebox.showinfo(APP_TITLE, "None of your topics is linked to a playlist yet.\n"
@@ -484,12 +595,12 @@ class App(tk.Tk):
 
         topics = {t: list(k) for t, k in self.topics.items()}
         auto = dict(self.config_data["auto_create"])
-        remove = self.remove_var.get()
+        remove = self.remove_var.get() and not core.is_watch_later(self.source_name)
         max_videos = self.config_data["max_videos_per_run"]
 
         def work():
             return core.sort_playlist(
-                self.youtube, self.config_data, topics, dry_run=dry_run,
+                self.youtube, self.config_data, topics, dry_run=dry_run, watch_ids=self.watch_ids,
                 remove_from_source=remove, max_videos=max_videos, auto_create=auto, log=self.log,
                 on_result=lambda v, t, a: self.events.put(("result", v, t, a)),
                 on_progress=lambda d, n: self.events.put(("progress", d, n)),
@@ -509,7 +620,7 @@ class App(tk.Tk):
         self._in_background(work, done, lambda: self._set_busy(False))
 
     def _confirm_text(self):
-        verb = "Move" if self.remove_var.get() else "Copy"
+        verb = "Move" if self.remove_var.get() and not core.is_watch_later(self.source_name) else "Copy"
         p = self.last_preview
         if p:
             if not p["sorted"]:
@@ -518,9 +629,13 @@ class App(tk.Tk):
             if p["new_topics"]:
                 n = len(p["new_topics"])
                 text += f" and create {n} new playlist{'s' if n != 1 else ''}"
-            return text + "?\n\nThis changes your YouTube account."
+            text += "?"
+            if p.get("promoted"):
+                text += (f"\n\nThis includes {p['promoted']} reclassified videos. "
+                         "Only provisional copies made by this app will be removed.")
+            return text + "\n\nThis changes your YouTube account."
         return f"{verb} videos from “{self.source_name}” into your topic playlists?\n\n" \
-               "This changes your YouTube account. Tip: click Preview first to see what will happen."
+               "This can also move earlier provisional copies. Click Preview to review changes first."
 
     def stop_run(self):
         self.stop_event.set()
@@ -563,6 +678,10 @@ class App(tk.Tk):
 
     def _add_result(self, video, topics, action):
         title = video["title"]
+        if "(closest topic)" in action:
+            title = "[Provisional] " + title
+        elif "(reclassified)" in action:
+            title = "[Reclassified] " + title
         if action.startswith(("would", "moved", "copied")):
             for topic in topics:
                 if topic in self._known_topics:
@@ -574,7 +693,7 @@ class App(tk.Tk):
             parent = self._group("skipped", "Already sorted before", "stay")
             self.tree.insert(parent, "end", text=title, tags=("video",))
         elif action == "error":
-            parent = self._group("error", "Couldn't be moved (see details)", "error")
+            parent = self._group("error", "Couldn't be sorted (see details)", "error")
             self.tree.insert(parent, "end", text=title, tags=("video",))
         else:
             parent = self._group("stay", f"Staying in “{self.source_name}”", "stay")
@@ -585,7 +704,8 @@ class App(tk.Tk):
     def _show_summary(self, s):
         if s["total"] == 0:
             self.results_title.set("Nothing to sort")
-            self.results_note.set(f"“{self.source_name}” is empty.")
+            self.results_note.set("No new accessible videos in this import." if core.is_watch_later(self.source_name)
+                                  else f"“{self.source_name}” is empty.")
             return
         stopped = " (stopped early)" if s["sorted"] + s["unmatched"] + s["skipped"] + s["errors"] < s["total"] else ""
         if s["dry_run"]:
@@ -594,9 +714,11 @@ class App(tk.Tk):
                                   "Nothing has changed yet — click Sort now to apply.")
         else:
             self.results_title.set("Done" + stopped)
-            note = f"{s['sorted']} sorted, {s['unmatched']} left in “{self.source_name}”."
+            note = f"{s['sorted']} sorted, {s['unmatched']} unmatched."
+            if core.is_watch_later(self.source_name):
+                note += " Watch Later unchanged."
             if s["errors"]:
-                note += f" {s['errors']} couldn't be moved."
+                note += f" {s['errors']} couldn't be sorted."
             self.results_note.set(note)
         self.log(f"Done. Quota used ≈ {s.get('quota_used', 0)} of {core.DAILY_QUOTA:,} daily units.")
 
@@ -613,8 +735,9 @@ class App(tk.Tk):
         self.settings_window = None
         self.persist()
         self._update_secrets_label()
+        self.last_preview = None
         if source_changed and self.youtube:
-            self.refresh()
+            self.refresh(on_done=self.auto_sync_watch)
 
     def _on_close(self):
         if self.busy and not messagebox.askyesno(APP_TITLE, "Sorting is still running. Quit anyway?",
@@ -800,7 +923,7 @@ class SettingsWindow(tk.Toplevel):
             self.test_result.set("")
             return
         topics = core.categorize_video({"title": title, "description": ""}, self.app.topics)
-        self.test_result.set("→ " + (", ".join(topics) if topics else "no topic (stays in To Sort)"))
+        self.test_result.set("→ " + (", ".join(topics) if topics else "no keyword match (use Preview for closest topic)"))
 
     # ------------------------------------------------------- playlists tab --
 
@@ -903,7 +1026,7 @@ class SettingsWindow(tk.Toplevel):
         row.pack(fill="x")
         ttk.Label(row, text="Playlist to sort from:").pack(side="left")
         ttk.Entry(row, textvariable=app.source_var, width=28).pack(side="left", padx=6)
-        ttk.Checkbutton(sorting, text="Remove videos from it once they're sorted",
+        ttk.Checkbutton(sorting, text="Remove sorted videos (regular playlists only)",
                         variable=app.remove_var).pack(anchor="w", pady=(8, 0))
         row = ttk.Frame(sorting)
         row.pack(fill="x", pady=(8, 0))
@@ -925,8 +1048,9 @@ class SettingsWindow(tk.Toplevel):
             ttk.Spinbox(row, from_=1, to=200, textvariable=var, width=4).pack(side="left", padx=5)
         ttk.Label(row, text="topics").pack(side="left")
         ttk.Label(auto, style="Muted.TLabel", wraplength=640, justify="left",
-                  text="The minimum grows automatically with a bigger backlog and more topics, "
-                       "so you won't get lots of tiny playlists.").pack(anchor="w", pady=(6, 0))
+                  text="Provisional copies count toward this minimum. When a category qualifies, "
+                       "Sort now moves those copies to it and keeps manual entries."
+                  ).pack(anchor="w", pady=(6, 0))
 
         account = ttk.LabelFrame(frame, text="Account", padding=12)
         account.pack(fill="x", pady=(12, 0))

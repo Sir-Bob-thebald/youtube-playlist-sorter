@@ -1,17 +1,17 @@
 # YouTube Playlist Sorter
 
-A small desktop app that empties a YouTube **"To Sort"** playlist by moving each video into a topic playlist (Philosophy, Math, Programming…), based on keywords in the video's title and description.
+Sort videos from **Watch Later** into topic playlists using keywords in their titles and descriptions.
 
-Drop videos into one holding playlist as you find them, then let the sorter file them away.
+[YouTube's API](https://developers.google.com/youtube/v3/docs/playlistItems/list) cannot list Watch Later. The app reads the Watch Later page through a separate local browser profile and copies matches into topic playlists. Your originals stay in Watch Later. The app remembers processed videos between runs.
 
 ## Features
 
 - **One-screen desktop app** (Tkinter, nothing extra to install): sign in, Preview, Sort now. There's a headless CLI too.
 - **Topic editor**: add, rename and delete topics and their keywords, with a live "try a title" tester
 - **Playlist mapping**: topics are matched to playlists by name automatically, and you can override any match or create a missing playlist in one click
-- **Creates new playlists on its own**: when several unmatched videos share a theme (say five chess videos), it creates a playlist for them, but only once enough of them have built up
+- **Creates new playlists on its own**: when several unmatched videos share a theme (say ten chess videos), it creates a playlist for them, but only once enough of them have built up
 - **Preview mode**: see exactly where every video would go before anything changes
-- **Move or copy**: optionally keep videos in the source playlist
+- **Move or copy**: choose either mode for regular playlists. Watch Later always uses copy mode
 - **Quota-aware**: caps videos per run, stops cleanly when the daily API quota runs out, and resumes where it left off
 - **Remembers your sign-in**: the OAuth token is cached locally, so you only log in once
 
@@ -46,7 +46,10 @@ You can also click **Code → Download ZIP** on GitHub and unzip it. The launche
 Both launchers install the required packages the first time they run. To start it by hand instead, run `python -m playlist_sorter` (or `py -m playlist_sorter` on Windows).
 
 1. Click **Sign in with Google**. A browser window opens for Google login.
-2. The main screen shows how many videos are waiting in your `To Sort` playlist. If that playlist doesn't exist yet, the app offers to create it.
+2. Click **Connect Watch Later**. Sign in to the same YouTube account in the separate Chrome window (Edge is also supported on Windows). Once you see your list, close that window and click **OK** in the app.
+   - After the first successful import, the app syncs at startup. Click **Sync now** for new videos during a session. Preview and Sort use the same imported selection.
+   - The separate browser stays signed in locally. Signing out of the sorter disables automatic sync. To sign out of YouTube in that profile, open **Connect Watch Later**, sign out in the browser, close it and cancel the dialog.
+   - If YouTube changes its layout or the browser cannot load your list, use **Import file** with a Google Takeout Watch Later CSV or **Import clipboard** with copied video links.
 3. Click **Preview** to see where every video would go, grouped by playlist. New playlists are marked with ★. Nothing changes in your account.
 4. Click **Sort now** to apply.
 
@@ -59,12 +62,13 @@ Everything else is in **Settings**:
 ### Command line
 
 ```bash
-python -m playlist_sorter --cli --dry-run          # preview
-python -m playlist_sorter --cli --max 40           # sort up to 40 videos
-python -m playlist_sorter --cli --keep             # copy instead of move
-python -m playlist_sorter --cli --source "Watch Later Sorting"
-python -m playlist_sorter --cli --no-new-playlists # only use existing topics
-python -m playlist_sorter --cli --min-new 5 --max-new 2 --max-topics 15
+python -m playlist_sorter --cli --dry-run  # sync after desktop setup and preview
+python -m playlist_sorter --cli --import-file "Watch later.csv" --dry-run          # preview
+python -m playlist_sorter --cli --import-file "Watch later.csv" --max 40           # sort up to 40 videos
+
+python -m playlist_sorter --cli --source "To Sort"  # use a regular playlist
+python -m playlist_sorter --cli --import-file "Watch later.csv" --no-new-playlists # only use existing topics
+python -m playlist_sorter --cli --import-file "Watch later.csv" --min-new 5 --max-new 2 --max-topics 15
 ```
 
 ## How classification works
@@ -74,25 +78,19 @@ For each topic, every keyword is matched case-insensitively at the start of a wo
 - **+3** if the keyword appears in the title
 - **+1** for each occurrence in the title or description
 
-If one topic clearly wins (more than twice the average score), the video goes there. Otherwise it is added to every topic that scored. Videos with no match stay in the source playlist.
+If one topic clearly wins (more than twice the average score), the video goes there. Otherwise it is added to every topic that scored. Videos with no match go through category discovery first, then closest-topic matching.
 
 ### New playlists for unmatched videos
 
 Before sorting, the app looks at every video in the source playlist that matches no topic and searches the titles for shared themes, such as a word or two-word phrase like *chess* or *black hole*. Common filler words (*explained*, *tutorial*, *episode*, *official*…) are ignored. The theme shared by the most videos becomes a new topic, gets its own private playlist, and the process repeats on the videos that are left.
 
-To avoid ending up with lots of playlists holding one or two videos, a theme only becomes a playlist if enough videos share it:
+The default threshold is **10 distinct videos**. Movie, film and cinema count together toward Movies. The threshold stays fixed as your collection grows. You can change it in Settings. The default limits are three new playlists per run and 20 topics overall.
 
-```
-minimum videos = max(min_videos, 5% of unmatched videos) + (number of topics ÷ 5)
-```
+**[Provisional]** means the video has no linked keyword match yet. The sorter picks one closest topic and keeps the original in its source. The first comparison of multiple topics downloads MiniLM and its tokenizer (about 24 MB) to `.topic-model`. Matching then runs locally. Review guesses in Preview.
 
-| Situation | Minimum videos for a new playlist |
-|---|---|
-| 14 unmatched, 4 topics | 3 |
-| 60 unmatched, 8 topics | 4 |
-| 200 unmatched, 12 topics | 12 |
+**[Reclassified]** means a provisional video now has a specific match. For example, nine provisional movie videos and one new movie video qualify for Movies. On **Sort now**, the app checks or adds the destination first. It removes only the exact provisional entry it inserted, after checking the playlist and video IDs. Manual entries and replacements stay in place. If a batch limit or failed transfer interrupts the move, run Sort again to resume. Sync and Preview do not change YouTube.
 
-So a large backlog needs a stronger theme, and the bar keeps rising as your collection gains topics. Two further caps apply: at most `max_new_per_run` new playlists per run (default 3) and at most `max_topics` topics in total (default 20). Videos that don't reach the minimum stay in the source playlist, and get grouped later once similar videos arrive.
+Keep `youtube_config.json` private and backed up. It stores provisional titles, descriptions and playlist-item IDs by YouTube channel, including videos no longer in Watch Later. Older processed records lack ownership evidence and are left alone.
 
 New topics are added to `topics.json`, where you can rename them or refine their keywords like any other topic. Use **Preview only** to see which playlists would be created before anything changes. All of these settings are on the **Sort** tab, and you can switch the feature off there.
 

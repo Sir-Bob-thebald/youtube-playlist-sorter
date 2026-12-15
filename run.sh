@@ -9,7 +9,7 @@ if [ -z "$PY" ]; then
     exit 1
 fi
 
-if ! "$PY" -c "import googleapiclient, google_auth_oauthlib" 2>/dev/null; then
+if ! "$PY" -c "import googleapiclient, google_auth_oauthlib, playwright.sync_api, numpy, onnxruntime, tokenizers, requests" 2>/dev/null; then
     echo "Installing required packages (first run only)..."
     "$PY" -m pip install -r requirements.txt
 fi

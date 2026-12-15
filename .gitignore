@@ -3,6 +3,7 @@ client_secret*.json
 !client_secret.example.json
 token.json
 youtube_config.json
+.topic-model/
 
 # Python
 __pycache__/

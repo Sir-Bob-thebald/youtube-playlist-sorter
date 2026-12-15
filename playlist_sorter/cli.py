@@ -3,23 +3,24 @@
 import argparse
 import sys
 
-from . import core
+from . import core, watch_later, watch_sync
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="python -m playlist_sorter --cli",
-        description="Sort videos from a YouTube 'To Sort' playlist into topic playlists.")
+        description="Sort videos from Watch Later or a named playlist into topic playlists.")
     parser.add_argument("--cli", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--secrets", help="path to client_secret.json")
-    parser.add_argument("--source", help="name of the source playlist (default: saved or 'To Sort')")
+    parser.add_argument("--source", help="name of the source playlist (default: saved or Watch Later)")
+    parser.add_argument("--import-file", help="Watch Later Takeout CSV or file of video links")
     parser.add_argument("--dry-run", action="store_true", help="preview without changing anything")
     parser.add_argument("--keep", action="store_true", help="copy instead of move (keep in source)")
     parser.add_argument("--max", type=int, default=None, help="maximum videos to process this run")
     parser.add_argument("--no-new-playlists", action="store_true",
                         help="don't create playlists for videos that match no topic")
     parser.add_argument("--min-new", type=int, metavar="N",
-                        help="minimum videos needed to start a new playlist (floor; scales up automatically)")
+                        help="minimum videos needed to start a new playlist (default 10)")
     parser.add_argument("--max-new", type=int, metavar="N", help="maximum new playlists per run")
     parser.add_argument("--max-topics", type=int, metavar="N", help="never grow beyond N topics")
     args = parser.parse_args(argv)
@@ -34,6 +35,23 @@ def main(argv=None):
         config["client_secrets_file"] = args.secrets
     if args.source:
         config["source_playlist_name"] = args.source
+    watch_ids = None
+    if args.import_file and not args.source:
+        config["source_playlist_name"] = core.DEFAULT_SOURCE_PLAYLIST
+    if core.is_watch_later(config["source_playlist_name"]):
+        try:
+            if args.import_file:
+                watch_ids = watch_later.read_file(args.import_file)
+            elif config.get("watch_auto_sync"):
+                watch_ids = watch_sync.sync()
+            else:
+                parser.error("Connect Watch Later in the desktop app first, or use --import-file.")
+        except (OSError, RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
+        if not watch_ids:
+            parser.error("No Watch Later videos found in the file.")
+    elif args.import_file:
+        parser.error("--import-file is only for Watch Later.")
     auto = config["auto_create"]
     if args.no_new_playlists:
         auto["enabled"] = False
@@ -67,8 +85,9 @@ def main(argv=None):
 
     summary = core.sort_playlist(youtube, config, topics, dry_run=args.dry_run,
                                  remove_from_source=not args.keep, max_videos=args.max,
-                                 auto_create=auto, log=print)
+                                 auto_create=auto, log=print, watch_ids=watch_ids)
     print(f"\nDone: {summary['sorted']} sorted, {summary['unmatched']} unmatched, "
+          f"{summary['provisional']} provisional, {summary['promoted']} reclassified, "
           f"{summary['skipped']} skipped, {summary['errors']} errors, "
           f"~{summary.get('quota_used', 0)} quota units used.")
     for t in summary["new_topics"]:

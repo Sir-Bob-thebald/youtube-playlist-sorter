@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import tempfile
 import time
 from collections import Counter, defaultdict
 
@@ -25,7 +26,8 @@ CONFIG_FILE = "youtube_config.json"
 TOPICS_FILE = "topics.json"
 TOKEN_FILE = "token.json"
 DEFAULT_CLIENT_SECRETS = "client_secret.json"
-DEFAULT_SOURCE_PLAYLIST = "To Sort"
+DEFAULT_SOURCE_PLAYLIST = "Watch Later"
+WATCH_LATER_ID = "WL"
 
 # YouTube Data API quota costs (units) for the calls we make.
 QUOTA_LIST = 1
@@ -38,7 +40,7 @@ UNAVAILABLE_TITLES = {"Deleted video", "Private video"}
 # Settings for creating new playlists from videos that match no topic.
 DEFAULT_AUTO_CREATE = {
     "enabled": True,
-    "min_videos": 3,      # floor for how many videos a new playlist must start with
+    "min_videos": 10,     # floor for how many videos a new playlist must start with
     "max_new_per_run": 3,
     "max_topics": 20,     # never grow beyond this many topics in total
 }
@@ -82,8 +84,13 @@ def load_config(path=CONFIG_FILE):
 
 
 def save_config(config, path=CONFIG_FILE):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2)
+    # Keep the last complete ownership ledger if the app stops during a write.
+    directory = os.path.dirname(os.path.abspath(path))
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        staged = os.path.join(tmp, "config.json")
+        with open(staged, "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=2)
+        os.replace(staged, path)
 
 
 def load_topics(path=TOPICS_FILE):
@@ -173,7 +180,13 @@ def auto_map_topics(playlists, topics):
     return mapping
 
 
+def is_watch_later(title):
+    return title.strip().casefold() == DEFAULT_SOURCE_PLAYLIST.casefold()
+
+
 def find_playlist(playlists, title):
+    if is_watch_later(title):
+        return WATCH_LATER_ID
     for pl in playlists:
         if pl["title"].lower() == title.lower():
             return pl["id"]
@@ -191,13 +204,27 @@ def create_playlist(youtube, title, description="", privacy="private"):
     return response["id"]
 
 
-def get_playlist_videos(youtube, playlist_id, log=_noop):
+def get_playlist_videos(youtube, playlist_id, log=_noop, watch_ids=None):
     """Fetch every available video in a playlist.
 
     All pages are read up front so that removing items while sorting does not
     shift later pages and cause videos to be skipped.
     """
     videos = []
+    if playlist_id == WATCH_LATER_ID:
+        if not watch_ids:
+            raise ValueError("Import Watch Later links first.")
+        for start in range(0, len(watch_ids), 50):
+            batch = watch_ids[start:start + 50]
+            response = youtube.videos().list(part="snippet", id=",".join(batch)).execute()
+            snippets = {item["id"]: item["snippet"] for item in response.get("items", [])}
+            for vid in batch:
+                if vid in snippets:
+                    snippet = snippets[vid]
+                    videos.append({"id": vid, "title": snippet["title"],
+                                   "description": snippet.get("description", "")})
+        log(f"Loaded {len(videos)} of {len(watch_ids)} imported videos. Watch Later stays intact.")
+        return videos
     page_token = None
     while True:
         response = youtube.playlistItems().list(
@@ -238,6 +265,8 @@ def score_video(video, topics):
             if not keyword:
                 continue
             pattern = r"\b" + re.escape(keyword)
+            if keyword == "app":
+                pattern += r"s?\b"
             if re.search(pattern, title):
                 scores[topic] += 3
             scores[topic] += len(re.findall(pattern, text))
@@ -283,8 +312,13 @@ small little old young many lot lots very made using use used vs pt vol chapter
 subscribe channel""".split())
 
 
+MOVIE_WORDS = ("movie", "movies", "film", "films", "cinema", "cinematic", "filmmaking", "cinematography")
+
+
 def _canon(word):
     """Fold simple plurals so 'game' and 'games' count as the same term."""
+    if word in MOVIE_WORDS:
+        return "movie"
     if len(word) > 4 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
         return word[:-1]
     return word
@@ -298,21 +332,16 @@ def _title_terms(title):
     for i, w in enumerate(words):
         if keep[i]:
             terms.setdefault(_canon(w), w)
-            if i + 1 < len(words) and keep[i + 1]:
+            if (i + 1 < len(words) and keep[i + 1]
+                    and w not in MOVIE_WORDS and words[i + 1] not in MOVIE_WORDS):
                 bigram = f"{w} {_canon(words[i + 1])}"
                 terms.setdefault(bigram, f"{w} {words[i + 1]}")
     return terms
 
 
-def new_playlist_threshold(unmatched_count, topic_count, base_min=3):
-    """Minimum number of videos a new playlist must start with.
-
-    It scales with context so playlists stay meaningful:
-      * a larger backlog demands bigger groups (5% of unmatched videos), and
-      * every 5 existing topics raise the bar by one, so the collection
-        gets pickier about adding more playlists as it grows.
-    """
-    return max(base_min, math.ceil(unmatched_count * 0.05)) + topic_count // 5
+def new_playlist_threshold(unmatched_count, topic_count, base_min=10):
+    """Keep the configured threshold fixed as the collection grows."""
+    return base_min
 
 
 def discover_topics(videos, topics, *, min_videos, max_new, max_topics):
@@ -320,7 +349,7 @@ def discover_topics(videos, topics, *, min_videos, max_new, max_topics):
 
     Greedy: repeatedly take the title term shared by the most remaining videos.
     A term only becomes a topic if at least ``min_videos`` videos share it; the
-    rest are left alone for a future run, once more similar videos turn up.
+    rest go through nearest-topic matching in the sorter.
     Returns a list of {'name', 'title', 'keywords', 'videos'}.
     """
     blocked = set()
@@ -342,7 +371,8 @@ def discover_topics(videos, topics, *, min_videos, max_new, max_topics):
         if not candidates:
             break
         # Prefer the most shared term; a two-word phrase gets a small bonus as it is more specific.
-        seed, _ = max(candidates, key=lambda tc: (tc[1] * (1.25 if " " in tc[0] else 1), len(tc[0])))
+        seed, _ = max(candidates, key=lambda tc: (tc[1] * (1.25 if " " in tc[0] else 1),
+                                                  tc[0] == "movie", len(tc[0])))
 
         cluster = [(v, terms) for v, terms in remaining if seed in terms]
         co = Counter(t for _v, terms in cluster for t in terms if t != seed)
@@ -352,13 +382,17 @@ def discover_topics(videos, topics, *, min_videos, max_new, max_topics):
                    if c >= needed and t not in blocked and not set(t.split()) <= seed_words][:5]
 
         name = surface[seed].most_common(1)[0][0]
+        keywords = [seed] + related
+        if seed == "movie":
+            name = "movies"
+            keywords = ["movie", "film", "cinema"]
         found.append({
             "name": name,
             "title": name.title(),
-            "keywords": [seed] + related,
+            "keywords": keywords,
             "videos": [v for v, _t in cluster],
         })
-        blocked.update([seed, *related])
+        blocked.update(keywords)
         cluster_ids = {id(v) for v, _t in cluster}
         remaining = [(v, t) for v, t in remaining if id(v) not in cluster_ids]
     return found
@@ -369,7 +403,7 @@ def _create_new_topics(youtube, videos, topics, mapping, auto_create, *, dry_run
 
     Mutates ``topics`` and ``mapping``. Returns a list describing each new topic.
     """
-    unmatched = [v for v in videos if not categorize_video(v, topics)]
+    unmatched = [v for v in videos if not any(t in mapping for t in categorize_video(v, topics))]
     if not unmatched:
         return []
     threshold = new_playlist_threshold(len(unmatched), len(topics), auto_create["min_videos"])
@@ -425,9 +459,45 @@ class QuotaTracker:
         self.used += units
 
 
+def _channel(youtube, quota):
+    response = youtube.channels().list(part="id", mine=True).execute()
+    quota.add(QUOTA_LIST)
+    return response["items"][0]["id"]
+
+
+def _ensure_copy(youtube, quota, pid, vid):
+    """Return only a newly inserted item's ID. Existing entries are never ours."""
+    response = youtube.playlistItems().list(
+        part="id", playlistId=pid, videoId=vid, maxResults=1).execute()
+    quota.add(QUOTA_LIST)
+    if response.get("items"):
+        return None
+    item = youtube.playlistItems().insert(
+        part="snippet", body={"snippet": {"playlistId": pid,
+            "resourceId": {"kind": "youtube#video", "videoId": vid}}}).execute()
+    quota.add(QUOTA_INSERT)
+    return item["id"]
+
+
+def _retire_copy(youtube, quota, record, vid, destinations):
+    """Delete only the recorded insertion, never a replacement or a manual duplicate."""
+    item_id = record.get("item_id")
+    if not item_id or record["playlist_id"] in destinations:
+        return
+    response = youtube.playlistItems().list(part="snippet", id=item_id).execute()
+    quota.add(QUOTA_LIST)
+    for item in response.get("items", []):
+        snippet = item["snippet"]
+        if (item["id"] == item_id and snippet["playlistId"] == record["playlist_id"]
+                and snippet["resourceId"]["videoId"] == vid):
+            youtube.playlistItems().delete(id=item_id).execute()
+            quota.add(QUOTA_DELETE)
+            return
+
+
 def sort_playlist(youtube, config, topics, *, dry_run=False, remove_from_source=True,
                   max_videos=None, delay=0.5, auto_create=None, log=_noop, on_result=None,
-                  on_progress=None, should_stop=lambda: False):
+                  on_progress=None, should_stop=lambda: False, watch_ids=None):
     """Sort videos from the source playlist into topic playlists.
 
     ``auto_create`` (see DEFAULT_AUTO_CREATE) enables creating new playlists for
@@ -442,17 +512,32 @@ def sort_playlist(youtube, config, topics, *, dry_run=False, remove_from_source=
     source_id = config["source_playlist_id"]
     topics = {t: list(k) for t, k in topics.items()}
     # Work on a copy so a preview never records placeholder playlists.
-    mapping = dict(config["topic_playlists"])
+    mapping = {t: pid for t, pid in config["topic_playlists"].items() if pid and pid != source_id}
     processed = config.setdefault("processed_videos", [])
     processed_set = set(processed)
 
-    videos = get_playlist_videos(youtube, source_id, log)
-    quota.add(QUOTA_LIST * max(1, -(-len(videos) // 50)))
+    if source_id == WATCH_LATER_ID:
+        remove_from_source = False
+        pending_ids = list(dict.fromkeys(v for v in (watch_ids or []) if v not in processed_set))
+        videos = get_playlist_videos(youtube, source_id, log, pending_ids) if pending_ids else []
+        quota.add(QUOTA_LIST * math.ceil(len(pending_ids) / 50))
+    else:
+        videos = get_playlist_videos(youtube, source_id, log)
+        quota.add(QUOTA_LIST * max(1, -(-len(videos) // 50)))
 
+    histories = config.get("provisional", {})
+    channel = _channel(youtube, quota) if histories else None
+    records = histories.get(channel, {})
+    # Keep these out of the ordinary queue. Even videos no longer in Watch Later
+    # can count toward discovery, without consuming the batch limit every run.
+    previous = [{"id": vid, "title": r["title"], "description": r.get("description", "")}
+                for vid, r in records.items()]
+    videos = [v for v in videos if v["id"] not in records]
     new_topics = []
     if auto_create and auto_create.get("enabled"):
         # Discovery looks at the whole backlog, not just this run's slice, for better context.
-        pending = [v for v in videos if v["id"] not in processed_set]
+        pending = previous + [v for v in videos if v["id"] not in processed_set]
+        pending = list({v["id"]: v for v in pending}.values())
         new_topics = _create_new_topics(youtube, pending, topics, mapping, auto_create,
                                         dry_run=dry_run, quota=quota, log=log)
         if new_topics and not dry_run:
@@ -461,18 +546,34 @@ def sort_playlist(youtube, config, topics, *, dry_run=False, remove_from_source=
             save_config(config)
     new_names = {t["name"] for t in new_topics}
 
+    promotions = [v for v in previous if any(t in mapping for t in categorize_video(v, topics))]
+    if new_names:
+        # Keep the qualifying new video with its older provisional group in a capped run.
+        videos.sort(key=lambda v: not new_names.intersection(categorize_video(v, topics)))
+    videos = promotions + videos
     if max_videos:
         videos = videos[:max_videos]
 
+    from .similarity import nearest
+    mapped = {t: keywords for t, keywords in topics.items() if t in mapping}
+    uncertain = [v for v in videos if v["id"] not in processed_set
+                 and not any(t in mapping for t in categorize_video(v, topics))]
+    guesses = nearest(uncertain, mapped, should_stop)
+    if guesses and not dry_run and channel is None:
+        channel = _channel(youtube, quota)
+
     summary = {"sorted": 0, "skipped": 0, "unmatched": 0, "errors": 0,
-               "total": len(videos), "dry_run": dry_run, "new_topics": new_topics}
+               "total": len(videos), "dry_run": dry_run, "new_topics": new_topics,
+               "promoted": 0, "provisional": 0}
 
     for i, video in enumerate(videos, 1):
         if should_stop():
             log("Stopped by user.")
             break
 
-        if video["id"] in processed_set:
+        vid = video["id"]
+        record = records.get(vid)
+        if vid in processed_set and not record:
             summary["skipped"] += 1
             _emit(on_result, video, [], "already processed")
             _emit(on_progress, i, len(videos))
@@ -480,6 +581,13 @@ def sort_playlist(youtube, config, topics, *, dry_run=False, remove_from_source=
 
         matched = categorize_video(video, topics)
         targets = [t for t in matched if t in mapping]
+        suffix = " (reclassified)" if record else ""
+        provisional = False
+        if not targets and video["id"] in guesses:
+            provisional = True
+            targets = matched = [guesses[video["id"]]]
+            suffix = " (closest topic)"
+            log(f"Closest topic: {video['title']} -> {targets[0]}")
 
         if not matched:
             summary["unmatched"] += 1
@@ -491,21 +599,16 @@ def sort_playlist(youtube, config, topics, *, dry_run=False, remove_from_source=
             _emit(on_result, video, matched, "no playlist mapped")
         elif dry_run:
             summary["sorted"] += 1
-            log(f"[preview] {video['title']} -> {', '.join(targets)}")
-            action = "would move" if remove_from_source else "would copy"
-            _emit(on_result, video, targets, action + _new_suffix(targets, new_names))
+            summary["promoted"] += int(bool(record))
+            summary["provisional"] += int(provisional)
+            log(f"[preview] {video['title']} -> {', '.join(targets)}{suffix}")
+            action = "would move" if record or (remove_from_source and not provisional) else "would copy"
+            _emit(on_result, video, targets, action + _new_suffix(targets, new_names) + suffix)
         else:
             added = []
             for topic in targets:
                 try:
-                    youtube.playlistItems().insert(
-                        part="snippet",
-                        body={"snippet": {
-                            "playlistId": mapping[topic],
-                            "resourceId": {"kind": "youtube#video", "videoId": video["id"]},
-                        }},
-                    ).execute()
-                    quota.add(QUOTA_INSERT)
+                    item_id = _ensure_copy(youtube, quota, mapping[topic], vid)
                     added.append(topic)
                 except googleapiclient.errors.HttpError as e:
                     log(f"Error adding '{video['title']}' to {topic}: {_http_reason(e)}")
@@ -516,20 +619,40 @@ def sort_playlist(youtube, config, topics, *, dry_run=False, remove_from_source=
                         summary["quota_used"] = quota.used
                         return summary
 
-            if added:
+            if record and len(added) == len(targets):
+                try:
+                    _retire_copy(youtube, quota, record, vid, {mapping[t] for t in targets})
+                except googleapiclient.errors.HttpError as e:
+                    log(f"Retrying provisional cleanup next run: {_http_reason(e)}")
+                    added = []
+                    if _is_quota_error(e):
+                        summary["errors"] += 1
+                        summary["quota_used"] = quota.used
+                        return summary
+            if added and (not record or len(added) == len(targets)):
                 action = "copied"
-                if remove_from_source:
+                if provisional:
+                    config.setdefault("provisional", {}).setdefault(channel, {})[vid] = {
+                        "title": video["title"], "description": video.get("description", ""),
+                        "playlist_id": mapping[added[0]], "item_id": item_id}
+                    summary["provisional"] += 1
+                elif record:
+                    del records[vid]
+                    summary["promoted"] += 1
+                    action = "moved"
+                elif remove_from_source:
                     try:
                         youtube.playlistItems().delete(id=video["playlist_item_id"]).execute()
                         quota.add(QUOTA_DELETE)
                         action = "moved"
                     except googleapiclient.errors.HttpError as e:
                         log(f"Error removing '{video['title']}' from source: {_http_reason(e)}")
-                processed.append(video["id"])
-                processed_set.add(video["id"])
+                if vid not in processed_set:
+                    processed.append(vid)
+                    processed_set.add(vid)
                 summary["sorted"] += 1
                 log(f"{action.capitalize()}: {video['title']} -> {', '.join(added)}")
-                _emit(on_result, video, added, action + _new_suffix(added, new_names))
+                _emit(on_result, video, added, action + _new_suffix(added, new_names) + suffix)
                 _save_progress(config, processed)
             else:
                 summary["errors"] += 1
